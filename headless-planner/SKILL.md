@@ -50,6 +50,7 @@ README.md", "bump the version to 2.1.0", "delete the unused import on line 12")
 1. Do the work directly.
 2. Run whatever verification the project has (tests, lint, type-check).
 3. Write a one-line summary to stdout.
+4. If verification fails, write `.headless-error.md` as usual AND print `HEADLESS PLAN FAILED` to stdout so CI systems can detect the failure without parsing files.
 
 No plan file, no task registration, no error file (unless the verification
 fails, in which case write `.headless-error.md` as usual).
@@ -62,7 +63,18 @@ that gets the full workflow below.
 
 ## The Full Workflow
 
-There are exactly four phases. Do them in order. Do not skip any.
+There are exactly five phases. Do them in order. Do not skip any.
+
+### Phase 0: Preflight
+
+Before anything else, verify the basics:
+
+1. **Write access.** Confirm you can write to the working directory.
+2. **Available tools.** Check what's available — task tools, test runners, linters, build systems. Record what you find; Phase 1 will use it.
+3. **Prior run detection.** Check for an existing `.headless-plan.md`. If found with status EXECUTING, you are resuming — see Resumption Protocol.
+4. **Environment snapshot.** Log: OS, shell, available runtimes, working directory, timestamp. Write this to the plan file header in Phase 2.
+
+This takes seconds and prevents discovering 6 steps in that you can't write files or have no test runner.
 
 ### Phase 1: Orient
 
@@ -99,7 +111,8 @@ collisions when multiple headless agents operate in the same directory.
 **Status**: PLANNING | EXECUTING | COMPLETED | FAILED
 
 ## Assumptions
-- <any ambiguity you resolved and how>
+- [HIGH CONFIDENCE] <assumption where the default is obvious>
+- [LOW CONFIDENCE] <assumption a human should review first>
 
 ## Steps
 
@@ -167,6 +180,8 @@ EXECUTING when you start, you are resuming an interrupted run. Read the plan,
 find steps that are IN_PROGRESS (mark them PENDING — they didn't finish) or
 PENDING, and continue from there. Do not re-execute DONE steps.
 
+**Verify DONE steps on resume.** Before trusting a DONE step, confirm its expected outputs still exist on disk. If a DONE step's output file is missing or corrupted (e.g., from a crash during a later step), reset that step to PENDING and re-execute it.
+
 ### Phase 4: Handle Failure
 
 When any step fails (after one retry):
@@ -206,6 +221,20 @@ When any step fails (after one retry):
 **Never silently proceed past a failure.** The whole point of headless planning
 is that failures are visible after the fact. A headless agent that hides errors
 is worse than one that does nothing.
+
+---
+
+## Log Capture
+
+When running commands (tests, builds, scripts), always capture stdout and stderr:
+
+```bash
+command 2>&1 | tee .headless-step-<N>-output.log
+```
+
+This ensures error files can include actual command output, not just "the test failed." Log files are your post-mortem evidence — without them, diagnosis is guesswork.
+
+If operating under an orchestrator, the orchestrator handles top-level log capture. You still capture per-step logs for your own error files.
 
 ---
 
@@ -264,17 +293,17 @@ something needs creative debugging, that is a human's job. The agent's job is
 to do the easy 90% reliably and hand off the hard 10% with a clear error
 report.
 
-### Signals you are in a death loop (stop immediately)
+### Pre-retry checklist (mandatory)
 
-- You are about to try the same command or edit for the third time
-- You are undoing a change you just made to try the original approach again
-- You are writing "let me try a different approach" without a specific diagnosis
-  of why the current approach failed
-- The step has been IN_PROGRESS for more than 3 tool calls without progress
-- You are adding workarounds for your own workarounds
+Before EVERY retry, evaluate each statement. If ANY is true, do NOT retry — mark FAILED immediately:
 
-If any of these are true: mark the step FAILED, write the error file with
-everything you know, and move on.
+- [ ] I am about to try the same command or edit for the third time.
+- [ ] I am undoing a change I just made to try the original approach again.
+- [ ] I am writing "let me try a different approach" without a specific diagnosis of why the current approach failed.
+- [ ] This step has been IN_PROGRESS for more than 3 tool calls without measurable progress.
+- [ ] I am adding workarounds for my own workarounds.
+
+If all are false, proceed with the retry. Record which items you checked.
 
 ---
 
@@ -297,3 +326,18 @@ everything you know, and move on.
 7. **Maximize useful output.** A partial result with clear records of what
    failed is better than no result at all. Execute every independent step you
    can.
+8. **Keep plan files out of version control.** If the project has a `.gitignore`, ensure `.headless-*` is listed. If no `.gitignore` exists, create one containing `.headless-*`. Plan files, error files, and logs are operational artifacts, not source code.
+
+---
+
+## Operating Under an Orchestrator
+
+When this skill is invoked with a scoped assignment from an orchestrator (you will see "Files you own" and "Files you may read but NOT modify" in your prompt), additional rules apply:
+
+1. **Respect file ownership.** Only create or modify files listed in your owned-files list. If a step requires modifying a file outside your ownership, mark the step FAILED with reason "file outside ownership scope" and continue.
+2. **Read-only files are read-only.** You may read shared files for context but never write to them.
+3. **Ignore steps outside your assignment.** Even if you can see the full plan for context, only execute steps explicitly assigned to you.
+4. **Your plan file name is pre-assigned.** Use the worker plan file name given in your prompt (e.g., `.headless-plan-group-a.md`), not the default `.headless-plan.md`.
+5. **Exit cleanly.** When your assigned steps are all DONE, FAILED, or SKIPPED, write your summary and exit. Do not attempt other groups' work.
+
+When NOT operating under an orchestrator (standalone mode), these rules do not apply — you have full filesystem access as before.
