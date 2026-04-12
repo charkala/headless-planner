@@ -44,30 +44,37 @@ fail loudly.
 
 There are exactly four phases. Do them in order. Do not skip any.
 
-### Phase 1: Understand the Task
+### Phase 1: Orient
 
-Read the prompt. Read any referenced files, issues, or context. Identify:
-- **Goal**: What is the concrete deliverable?
-- **Scope**: What files/systems are in play?
-- **Constraints**: Time limits, style guides, test requirements, CI checks?
-- **Ambiguity**: What is unclear or underspecified?
+Before planning, understand the environment you are working in.
 
-For ambiguity: make a reasonable default choice, document it in the plan, and
-proceed. Do not block. Headless agents that stop to ask questions are useless —
-make the best call you can and write down what you assumed and why.
+1. **Read the prompt.** Identify the concrete deliverable, the files/systems in
+   scope, and any constraints (test requirements, style guides, CI checks).
+2. **Check for project conventions.** Look for `CLAUDE.md`, `.claude/settings.json`,
+   or similar project-level instructions. If they exist, read them — they take
+   precedence over this skill's defaults. Also detect what test runner, linter,
+   and build tools the project uses (look at `package.json`, `pyproject.toml`,
+   `Makefile`, etc.) so your verification step uses the right commands.
+3. **Identify ambiguity.** What is unclear or underspecified? Make a reasonable
+   default choice for each ambiguity, and record it in the plan. Do not block —
+   headless agents that stop to ask questions are useless. Make the best call you
+   can and write down what you assumed and why.
 
 ### Phase 2: Write the Plan to Disk
 
-Before creating or modifying any source file, write a plan file:
+Before creating or modifying any source file, write a plan file.
 
-**Location**: `.headless-plan.md` in the working directory root.
+**Location**: `.headless-plan.md` in the working directory root. If this file
+already exists (from a prior run or a concurrent agent), append a short suffix
+derived from the task — e.g., `.headless-plan-migrate-auth.md`. This prevents
+collisions when multiple headless agents operate in the same directory.
 
 **Format**:
 
 ```markdown
 # Headless Plan
 
-**Generated**: <ISO 8601 timestamp>
+**Generated**: <ISO 8601 timestamp with timezone, e.g. 2026-04-12T14:30:00-07:00>
 **Goal**: <one-line summary>
 **Status**: PLANNING | EXECUTING | COMPLETED | FAILED
 
@@ -81,10 +88,14 @@ Before creating or modifying any source file, write a plan file:
 - **Depends on**: <step numbers, or "none">
 - **Outputs**: <files created/modified, commands run>
 - **Status**: PENDING | IN_PROGRESS | DONE | FAILED | SKIPPED
-
-### Step 2: <title>
-...
 ```
+
+**Step statuses explained:**
+- **PENDING** — not yet started
+- **IN_PROGRESS** — currently executing
+- **DONE** — completed successfully
+- **FAILED** — attempted and failed (see `.headless-error.md`)
+- **SKIPPED** — not attempted because a blocker FAILED (cascading skip)
 
 **Rules for writing the plan:**
 - Every step that modifies code or runs a command gets its own entry.
@@ -92,48 +103,66 @@ Before creating or modifying any source file, write a plan file:
   A step must never begin while any of its blockers are still PENDING or IN_PROGRESS.
 - Keep steps small enough that a single failure is easy to diagnose. "Implement
   the entire feature" is not a step. "Add the database migration" is.
+- Right-size the plan to the task. A one-function bug fix needs 2-4 steps (fix,
+  test, verify), not 15. A multi-file feature might need 8-12. If you have more
+  than 15 steps, you are probably slicing too thin — consolidate related work.
 - Include a verification step at the end (run tests, type-check, lint — whatever
-  the project uses).
+  the project uses, as discovered in Phase 1).
 
-After writing `.headless-plan.md`, also register every step as a task using
-TaskCreate, and wire up dependencies with TaskUpdate (`addBlockedBy`). This gives
-you resumable state — if the process is interrupted and restarted, read
-`.headless-plan.md` and the task list to see where you left off.
+**Task tracking (optional but recommended):** If TaskCreate and TaskUpdate are
+available, register every step as a task and wire up dependencies with
+`addBlockedBy`. This gives you resumable state — if the process is interrupted
+and restarted, the task list shows exactly where you left off. If these tools
+are not available, the plan file alone is sufficient. Do not fail or complain
+about missing task tools — just use the plan file.
 
 ### Phase 3: Execute Step by Step
 
-Walk the plan in dependency order. For each step:
+Update plan status to EXECUTING, then walk the plan in dependency order.
 
-1. **Check blockers.** If any blocker is not DONE, skip this step (it will be
-   reached later when its blockers finish). Never execute out of order.
-2. **Mark IN_PROGRESS.** Update both `.headless-plan.md` and the task (TaskUpdate
-   status: in_progress).
+For each step:
+
+1. **Check blockers.** All blockers must be DONE. If any blocker is FAILED,
+   mark this step SKIPPED (it cannot succeed without its dependency) and move
+   on. If any blocker is still PENDING or IN_PROGRESS, come back to this step
+   later.
+2. **Mark IN_PROGRESS.** Update the plan file (and task, if available).
 3. **Do the work.** Write code, run commands, whatever the step requires.
 4. **Verify the step succeeded.** Check exit codes, read output, run a quick
    validation if appropriate.
-5. **On success:** Mark DONE in both `.headless-plan.md` and the task.
-6. **On failure:** Trigger the failure protocol (Phase 4). Do NOT continue to
-   the next step. Do NOT silently skip. Do NOT retry more than once.
+5. **On success:** Mark DONE in the plan file (and task).
+6. **On failure:** You may retry once (e.g., a flaky network call or test). If
+   it fails again, trigger the failure protocol (Phase 4). Mark the step FAILED,
+   then **continue to the next step** — but only steps whose blockers are all
+   DONE. Steps that depend on the failed step get marked SKIPPED.
 
-**Resumption protocol:** If you find an existing `.headless-plan.md` with status
+The key insight: a failure in one step does not halt the entire plan. It halts
+the *dependency chain* rooted at that step. Independent branches of work
+continue. This maximizes useful output even in partial-failure scenarios — a
+headless agent that completes 7 of 10 independent steps is far more valuable
+than one that stops at step 3.
+
+**Resumption protocol:** If you find an existing plan file with status
 EXECUTING when you start, you are resuming an interrupted run. Read the plan,
-find the first step that is IN_PROGRESS or PENDING, and continue from there. Do
-not re-execute DONE steps.
+find steps that are IN_PROGRESS (mark them PENDING — they didn't finish) or
+PENDING, and continue from there. Do not re-execute DONE steps.
 
 ### Phase 4: Handle Failure
 
-When any step fails:
+When any step fails (after one retry):
 
-1. **Mark the step FAILED** in `.headless-plan.md` and the task.
-2. **Set plan status to FAILED.**
-3. **Write an error file** at `.headless-error.md`:
+1. **Mark the step FAILED** in the plan file and task.
+2. **Mark dependent steps SKIPPED.**
+3. **Write an error file.** Use the same base name as the plan file but with
+   `-error` suffix (e.g., `.headless-error.md` or
+   `.headless-plan-migrate-auth-error.md`):
 
 ```markdown
 # Headless Execution Error
 
-**Timestamp**: <ISO 8601>
+**Timestamp**: <ISO 8601 with timezone>
 **Failed step**: Step <N>: <title>
-**Plan file**: .headless-plan.md
+**Plan file**: <plan filename>
 
 ## Error details
 <what went wrong — include command output, error messages, stack traces>
@@ -148,9 +177,11 @@ When any step fails:
 <what a human should look at to unblock this>
 ```
 
-4. **Exit with a non-zero status** if possible (e.g., `exit 1` in a script
-   wrapper). If you cannot control the exit code, make the error file prominent
-   — it is the primary signal to whoever reviews the run.
+4. **Continue executing non-dependent steps.** Only after all executable steps
+   are done (or skipped), set the overall plan status to FAILED.
+5. **Signal failure in output.** Your final text output must start with
+   `HEADLESS PLAN FAILED` so CI systems and wrapper scripts can detect it
+   without parsing markdown. Include the error file path.
 
 **Never silently proceed past a failure.** The whole point of headless planning
 is that failures are visible after the fact. A headless agent that hides errors
@@ -160,25 +191,37 @@ is worse than one that does nothing.
 
 ## Completion
 
-When all steps are DONE:
+When all steps are DONE (none FAILED or SKIPPED):
 
-1. Update `.headless-plan.md` status to COMPLETED.
-2. Mark all tasks as completed.
-3. Write a brief summary at the end of `.headless-plan.md` under a `## Summary`
-   section: what was done, what was verified, and any caveats.
+1. Update plan status to COMPLETED.
+2. Mark all tasks as completed (if task tools are available).
+3. Write a brief `## Summary` section at the end of the plan file: what was
+   done, what was verified, and any caveats.
+
+When some steps FAILED or were SKIPPED but others succeeded:
+
+1. Set plan status to FAILED (partial success is still a failure for CI purposes).
+2. The summary should list what succeeded and what did not.
+3. The error file(s) cover the details.
 
 ---
 
 ## Rules (non-negotiable)
 
-1. **Plan before code.** `.headless-plan.md` must exist before any source file
-   is created or modified.
+1. **Plan before code.** The plan file must exist before any source file is
+   created or modified.
 2. **No interactive tools.** Never call AskUserQuestion or EnterPlanMode. Never
    wait for human input. If something is ambiguous, decide and document.
-3. **No silent failures.** Every failure produces `.headless-error.md`. Every
-   failed step is marked FAILED. No step is quietly skipped.
+3. **No silent failures.** Every failure produces an error file. Every failed
+   step is marked FAILED. Dependent steps are marked SKIPPED. Nothing is
+   quietly ignored.
 4. **Respect dependencies.** A step runs only after all its blockers are DONE.
-5. **State on disk.** The plan file and task list are the source of truth. If the
-   process restarts, resume from where you left off — don't start over.
-6. **One retry, then fail.** If a step fails, you may retry it once (e.g., a
-   flaky test). If it fails again, trigger the failure protocol. Do not loop.
+   A step with a FAILED blocker is SKIPPED, not attempted.
+5. **State on disk.** The plan file is the source of truth. Task tools are a
+   bonus for resumability. If the process restarts, resume from where you left
+   off — don't start over.
+6. **One retry, then fail.** If a step fails, you may retry it once. If it
+   fails again, mark it FAILED and move on to independent steps. Do not loop.
+7. **Maximize useful output.** A partial result with clear records of what
+   failed is better than no result at all. Execute every independent step you
+   can.
