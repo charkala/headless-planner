@@ -1,6 +1,6 @@
-# Headless Agent Skills
+# Claude Headless Toolkit
 
-A skill pack for autonomous Claude Code execution.
+A skill pack for disciplined, autonomous Claude Code execution — plan, execute, orchestrate.
 
 ## Skills
 
