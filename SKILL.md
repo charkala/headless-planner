@@ -226,6 +226,58 @@ When some steps FAILED or were SKIPPED but others succeeded:
 
 ---
 
+## Breaking the Death Loop
+
+The death loop is the #1 failure mode for headless agents: try something, it
+fails, try a slight variation, that fails, try another, burn through context
+and tokens, produce garbage or give up. This section exists to prevent it.
+
+### The retry discipline
+
+When a step fails, you get **one retry** — but only if you follow this protocol:
+
+1. **Diagnose first.** Before retrying, read the error output carefully. Write
+   a one-sentence diagnosis in the plan file under the step: what specifically
+   went wrong and why. "It failed" is not a diagnosis. "The migration failed
+   because column `user_id` already exists from a prior partial run" is.
+
+2. **Change your approach.** The retry must differ from the first attempt in a
+   way that addresses the diagnosis. If you cannot articulate what you are
+   doing differently, do not retry — you will get the same result. Mark FAILED
+   immediately.
+
+3. **Record the diff.** In the plan file, note what you changed between attempt
+   1 and attempt 2 under the step. This creates a trail that makes post-mortems
+   possible.
+
+If the retry also fails: **stop.** Mark FAILED. Write the error file. Move on
+to independent steps. Do not attempt a third try, do not try a "completely
+different approach," do not start debugging in a loop. Two attempts is the
+hard ceiling.
+
+### Why two attempts, not more
+
+Headless agents that retry more than twice almost never succeed — they just
+burn tokens producing increasingly confused variations of the same broken
+approach. The value of a headless agent is predictable, bounded execution. If
+something needs creative debugging, that is a human's job. The agent's job is
+to do the easy 90% reliably and hand off the hard 10% with a clear error
+report.
+
+### Signals you are in a death loop (stop immediately)
+
+- You are about to try the same command or edit for the third time
+- You are undoing a change you just made to try the original approach again
+- You are writing "let me try a different approach" without a specific diagnosis
+  of why the current approach failed
+- The step has been IN_PROGRESS for more than 3 tool calls without progress
+- You are adding workarounds for your own workarounds
+
+If any of these are true: mark the step FAILED, write the error file with
+everything you know, and move on.
+
+---
+
 ## Rules (non-negotiable)
 
 1. **Plan before code.** The plan file must exist before any source file is
@@ -240,8 +292,8 @@ When some steps FAILED or were SKIPPED but others succeeded:
 5. **State on disk.** The plan file is the source of truth. Task tools are a
    bonus for resumability. If the process restarts, resume from where you left
    off — don't start over.
-6. **One retry, then fail.** If a step fails, you may retry it once. If it
-   fails again, mark it FAILED and move on to independent steps. Do not loop.
+6. **Diagnose before retry.** Never retry a failed step without a written
+   diagnosis and a changed approach. Two attempts max, then FAILED. No loops.
 7. **Maximize useful output.** A partial result with clear records of what
    failed is better than no result at all. Execute every independent step you
    can.
