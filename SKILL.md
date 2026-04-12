@@ -40,7 +40,27 @@ fail loudly.
 
 ---
 
-## The Workflow
+## Small tasks: the lightweight path
+
+Not every headless task needs a full plan. If the task is trivial — a single
+file change with an obvious fix and no ambiguity (e.g., "fix the typo in
+README.md", "bump the version to 2.1.0", "delete the unused import on line 12")
+— skip the full workflow and instead:
+
+1. Do the work directly.
+2. Run whatever verification the project has (tests, lint, type-check).
+3. Write a one-line summary to stdout.
+
+No plan file, no task registration, no error file (unless the verification
+fails, in which case write `.headless-error.md` as usual).
+
+The threshold: if the task touches **one file**, has **no ambiguity**, and
+requires **no dependency ordering**, take the lightweight path. Anything beyond
+that gets the full workflow below.
+
+---
+
+## The Full Workflow
 
 There are exactly four phases. Do them in order. Do not skip any.
 
