@@ -1,36 +1,40 @@
 ---
 name: headless-orchestrator
 description: >
-  Multi-agent orchestration for headless Claude Code. Use this skill when a
-  headless task is large enough to benefit from parallel execution — multiple
-  independent workstreams, multi-module changes, or any plan where 3+ step
-  groups touch disjoint file sets. This skill sits above the headless-planner
-  (worker) skill: the orchestrator plans and partitions, workers execute. Also
-  use when the user explicitly asks for multi-agent, parallel, or concurrent
-  headless execution. Do NOT use for simple tasks that a single headless agent
-  can handle sequentially — use headless-planner directly for those.
+  Multi-agent planning and partitioning for headless Claude Code. Use this skill
+  when a headless task is large enough to benefit from parallel execution —
+  multiple independent workstreams, multi-module changes, or any plan where 3+
+  step groups touch disjoint file sets. This skill plans and partitions only: it
+  writes a full orchestration plan, worker prompt files, and a verification
+  prompt, then exits. An external orchestrator (script, CI pipeline, or another
+  agent system) handles process spawning, monitoring, and result collection.
+  Do NOT use for simple tasks that a single headless agent can handle
+  sequentially — use headless-planner directly for those.
 ---
 
 # Headless Orchestrator
 
-A coordination layer for splitting headless work across multiple Claude Code
-agents running in parallel. The orchestrator never writes application code
-itself — it plans, partitions, delegates, monitors, and merges.
+A planning and partitioning layer for splitting headless work across multiple
+Claude Code agents. The orchestrator never writes application code and never
+spawns processes — it plans, partitions, writes prompt files, and exits. An
+external orchestrator consumes those files to manage worker lifecycle.
 
 ## Relationship to headless-planner
 
 This is a two-skill system:
 
 - **headless-orchestrator** (this skill) — plans the work, decides what can
-  run in parallel, spawns worker agents, monitors results, runs final
-  verification.
-- **headless-planner** (worker skill) — each spawned agent receives this skill
-  and uses it to execute its assigned steps with full plan-to-disk discipline.
+  run in parallel, writes self-contained prompt files for each worker and a
+  verification prompt. Then it exits.
+- **headless-planner** (worker skill) — each worker agent, spawned by the
+  external orchestrator, receives this skill inlined in its prompt and uses
+  it to execute its assigned steps with full plan-to-disk discipline.
 
-The orchestrator must always pass the headless-planner SKILL.md to every
-worker it spawns, so workers have their own planning and failure-handling
-framework. Workers never know about the orchestrator — they just execute
-their scoped assignment and exit.
+The orchestrator writes the complete headless-planner SKILL.md into every
+worker prompt file, so workers have their own planning and failure-handling
+framework without needing filesystem access to skill files. Workers never
+know about the orchestrator — they just execute their scoped assignment and
+exit.
 
 ## When to orchestrate vs. single-agent
 
@@ -48,8 +52,7 @@ Over-parallelizing simple work adds coordination overhead for no benefit.
 
 ## The Orchestration Workflow
 
-Five phases. The orchestrator executes all five. Workers only see their
-slice of Phase 3.
+Two phases. The planning agent executes both, writes output files, and exits.
 
 ### Phase 1: Orient
 
@@ -57,15 +60,14 @@ Same as headless-planner Phase 1, but at a higher altitude:
 
 1. **Read the prompt.** Identify the full scope of work.
 2. **Check project conventions.** Read `CLAUDE.md`, detect tooling (test
-   runners, linters, build systems). This information will be forwarded to
-   every worker.
+   runners, linters, build systems). This information will be included in
+   every worker prompt.
 3. **Identify ambiguity.** Resolve and document — same rules as headless-planner.
 4. **Preflight checks:**
-   - Confirm `claude` CLI is available and on PATH.
    - Confirm write access to the working directory.
    - Detect available runtimes, test tools, linters.
    - Check for existing `.headless-orchestration.md` (prior/interrupted run).
-   - Log environment: OS, shell, working directory, timestamp, `claude --version`.
+   - Log environment: OS, shell, working directory, timestamp.
 
 ### Phase 2: Plan and Partition
 
@@ -80,12 +82,11 @@ Write `.headless-orchestration.md` in the working directory root.
 
 **Generated**: <ISO 8601 timestamp with timezone>
 **Goal**: <one-line summary>
-**Status**: PLANNING | SPAWNING | MONITORING | MERGING | COMPLETED | FAILED
+**Status**: PLANNING | PLANNED | FAILED
 
 ## Environment
 - **OS**: <detected>
 - **Shell**: <detected>
-- **Claude CLI**: <version>
 - **Test runner**: <detected or "none">
 - **Linter**: <detected or "none">
 
@@ -111,12 +112,14 @@ Add an `## Agent Groups` section:
 - **Steps**: 1, 2, 5
 - **Owned files**: src/auth/*, src/middleware/auth.ts
 - **Depends on groups**: none
+- **Worker prompt file**: .headless-worker-prompt-group-a.md
 - **Worker plan file**: .headless-plan-group-a.md
 
 ### Group B: <name>
 - **Steps**: 3, 4
 - **Owned files**: src/api/routes.ts, src/api/handlers/*
 - **Depends on groups**: none
+- **Worker prompt file**: .headless-worker-prompt-group-b.md
 - **Worker plan file**: .headless-plan-group-b.md
 ```
 
@@ -141,18 +144,41 @@ Add a wave plan:
 
 ### Wave 2 (after Wave 1 completes)
 - Group C (depends on A, B)
-
-### Wave 3 (after all waves — orchestrator runs this directly)
-- Final verification
 ```
 
-### Phase 3: Spawn Workers
+Add a verification checklist:
 
-Update orchestration plan status to SPAWNING.
+```markdown
+## Verification Checklist
+- [ ] Run full test suite: <detected test command>
+- [ ] Run linter: <detected lint command>
+- [ ] Run type checker: <detected type-check command>
+- [ ] Run build: <detected build command>
+- [ ] Confirm no file modified by more than one worker: git diff --name-only
+```
 
-#### 3a: Build worker prompts
+## Output Contract
 
-Each worker gets a self-contained prompt:
+After planning and partitioning, the orchestrator writes these files and exits.
+This is the interface between the CC planning agent and the external process
+manager.
+
+### 1. Orchestration plan: `.headless-orchestration.md`
+
+The full plan with groups, waves, file ownership, shared read-only files, and
+the verification checklist. Status is set to PLANNED when all output files are
+written successfully.
+
+### 2. Worker prompt files: `.headless-worker-prompt-group-<name>.md`
+
+One file per group. Each contains a complete, self-contained prompt for a
+worker CC agent. The external orchestrator runs each as:
+
+```bash
+claude -p "$(cat .headless-worker-prompt-group-a.md)"
+```
+
+Each worker prompt file contains:
 
 ```
 You are a headless Claude Code worker agent. Execute the steps assigned to
@@ -161,6 +187,7 @@ you using the headless-planner workflow below.
 ## Your assignment
 
 **Group**: <group name>
+**Worker plan file**: <assigned plan file name, e.g. .headless-plan-group-a.md>
 **Steps to execute**:
 <only this group's steps, renumbered from 1>
 
@@ -180,107 +207,169 @@ you using the headless-planner workflow below.
 <full contents of headless-planner SKILL.md>
 ```
 
-**Critical**: Include the complete headless-planner SKILL.md inline. Workers
-don't have access to skill files.
+**Critical**: Include the complete headless-planner SKILL.md content inline.
+Workers don't have filesystem access to skill files.
 
-#### 3b: Spawn agents
+### 3. Verification prompt: `.headless-verification-prompt.md`
 
-```bash
-claude -p "<worker prompt>" \
-  --output-format text \
-  --max-turns 50 \
-  2>&1 | tee .headless-log-group-a.log &
+A prompt for a final CC agent to run after all workers finish. Contains:
+
+```
+You are a headless Claude Code verification agent. All worker agents have
+finished. Run the full project verification suite and report results.
+
+## Verification steps
+1. Check for file conflicts: verify no file was modified by more than one
+   worker (run git diff --name-only and cross-reference with the ownership
+   list below).
+2. Run the full test suite: <detected test command>
+3. Run the linter: <detected lint command>
+4. Run the type checker: <detected type-check command>
+5. Run the build: <detected build command>
+
+## File ownership reference
+<group-to-files mapping from the orchestration plan>
+
+## Expected worker plan files
+<list of .headless-plan-group-*.md files to check for COMPLETED/FAILED status>
+
+## Reporting
+- If all checks pass: print HEADLESS ORCHESTRATION VERIFIED
+- If any check fails: write .headless-verification-error.md with details
+  and print HEADLESS ORCHESTRATION FAILED
 ```
 
-Capture PIDs. All groups in a wave launch simultaneously. Wait for wave N
-to finish before launching wave N+1.
+### 4. Final status
 
-#### 3c: Monitor
+After writing all output files, update `.headless-orchestration.md` status
+to PLANNED and print `HEADLESS ORCHESTRATION PLANNED` to stdout. The planning
+agent's job is done.
 
-Check processes every 30 seconds. When a process exits, capture exit code
-and read the worker's plan file. Do NOT interfere with running workers.
+## How the External Orchestrator Uses These Files
 
-### Phase 4: Collect and Assess
+The expected workflow from the external orchestrator's perspective:
 
-After all workers in a wave exit:
+```
+1. Spawn CC with orchestrator skill → writes plan + prompt files, then exits
+2. Read .headless-orchestration.md, parse the Waves section
+3. For each wave in order:
+   a. Spawn worker CC agents in parallel: claude -p "$(cat .headless-worker-prompt-group-X.md)"
+   b. Wait for all workers in the wave to exit
+   c. Check exit codes and read worker plan files
+   d. If any worker FAILED, skip downstream groups that depend on it
+4. After all waves: spawn verification agent: claude -p "$(cat .headless-verification-prompt.md)"
+5. Read final results from worker plan files and verification output
+```
 
-1. Read every worker plan file for step statuses.
-2. Read any error files.
-3. Assess:
-   - All COMPLETED → next wave or Phase 5.
-   - Some FAILED → mark dependent downstream groups SKIPPED, continue
-     with independent groups.
-   - All FAILED → skip remaining waves, go to Phase 5 as FAILED.
-4. Update orchestration plan with per-group results.
+### Example: minimal orchestrator script
 
-### Phase 5: Merge and Verify
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-#### 5a: Conflict check
+# Phase 1: Plan
+claude -p "$TASK_PROMPT" --allowedTools "Read,Write,Glob,Grep,Bash,Edit" \
+  2>&1 | tee .headless-log-planning.log
+grep -q "PLANNED" .headless-orchestration.md || { echo "Planning failed"; exit 1; }
 
-Run `git diff --name-only` to verify no file was modified by more than one
-worker. If conflict found: orchestrator bug, mark FAILED.
+# Phase 2: Execute waves
+max_wave=$(grep -oP 'Wave \K[0-9]+' .headless-orchestration.md | sort -n | tail -1)
+overall_exit=0
 
-#### 5b: Final verification
+for wave in $(seq 1 "$max_wave"); do
+  pids=()
+  groups=$(sed -n "/^### Wave $wave/,/^### Wave/p" .headless-orchestration.md \
+    | grep -oP 'Group \K[A-Z]' || true)
 
-Run the full project verification suite (tests, lint, types, build). Not
-just individual workers' scoped tests — the whole thing.
+  for group in $groups; do
+    name=$(echo "$group" | tr '[:upper:]' '[:lower:]')
+    prompt_file=".headless-worker-prompt-group-${name}.md"
+    [ -f "$prompt_file" ] || continue
+    claude -p "$(cat "$prompt_file")" 2>&1 | tee ".headless-log-group-${name}.log" &
+    pids+=($!)
+  done
 
-#### 5c: Write summary
+  for pid in "${pids[@]}"; do
+    wait "$pid" || overall_exit=1
+  done
+done
 
-Append to orchestration plan: duration, worker count, waves, what
-succeeded/failed, verification results, output artifacts with paths.
+# Phase 3: Verify
+claude -p "$(cat .headless-verification-prompt.md)" 2>&1 | tee .headless-log-verification.log
+grep -q "VERIFIED" .headless-log-verification.log || overall_exit=1
 
-#### 5d: Final output
-
-- All succeeded: `HEADLESS ORCHESTRATION COMPLETED` (exit 0)
-- Any failed: `HEADLESS ORCHESTRATION FAILED` (exit 1)
+exit $overall_exit
+```
 
 ## Resumption
 
-If existing `.headless-orchestration.md` has status SPAWNING or MONITORING:
+If an existing `.headless-orchestration.md` is found with status PLANNING:
 
-1. Identify completed, in-flight, and not-started groups.
-2. COMPLETED groups → don't re-run.
-3. EXECUTING groups → verify DONE steps' outputs exist on disk. Reset
-   IN_PROGRESS to PENDING.
-4. Not started → spawn normally.
-5. Resume from appropriate wave.
+1. The prior planning run was interrupted. Read the partial plan.
+2. If steps and groups are already written, verify completeness and continue
+   writing any missing worker prompt files.
+3. If the plan is incomplete, restart planning from the beginning — partial
+   plans are not trustworthy.
 
-If status is MERGING: re-run Phase 5.
+If status is PLANNED: planning already succeeded. The external orchestrator
+should proceed to spawning workers. Do not re-plan.
+
+If status is FAILED: a prior planning attempt failed. Read the error file,
+re-evaluate, and attempt a fresh plan.
 
 ## Failure Escalation
 
-Write `.headless-orchestration-error.md` when: partitioning conflict, worker
-crashed without producing a plan file, final verification fails, or
-orchestrator encounters unexpected error.
+Write `.headless-orchestration-error.md` when:
 
-## Timeouts
+- Partitioning conflict (a file would need to be in two groups)
+- Ambiguity too severe to resolve without human input
+- Cannot detect any test/lint/build tooling and the task requires verification
+- Any unexpected error during planning
 
-- **Per-worker**: 10 min no new log output → kill (SIGTERM, then SIGKILL
-  after 10s), mark FAILED.
-- **Overall**: 30 min wall-clock → kill all, mark FAILED.
-- **Stuck detection**: 5 min no log modification → kill, mark FAILED.
-- Task prompt can override these defaults.
+Format:
+
+```markdown
+# Headless Orchestration Error
+
+**Timestamp**: <ISO 8601 with timezone>
+**Phase**: <Orient or Plan and Partition>
+**Plan file**: .headless-orchestration.md
+
+## Error details
+<what went wrong>
+
+## Context
+<what the planning agent was trying to do>
+
+## Suggested next steps
+<what a human should look at>
+```
+
+Set orchestration plan status to FAILED. Print `HEADLESS ORCHESTRATION FAILED`
+to stdout.
 
 ## What the orchestrator must NOT do
 
-1. Never write application code.
-2. Never modify files owned by a running worker.
-3. Never re-run a worker's failed step itself.
-4. Never spawn more than 5 workers simultaneously.
-5. Never prompt for human input.
+1. Never write application code — zero source file modifications.
+2. Never spawn or manage processes — the external orchestrator does this.
+3. Never execute worker steps — not even "just one quick fix."
+4. Never monitor or wait for workers — write the plan and exit.
+5. Never prompt for human input — decide and document.
 
 ## File layout after a run
 
 ```
 project-root/
-├── .headless-orchestration.md
-├── .headless-orchestration-error.md    (if errors)
-├── .headless-plan-group-a.md
-├── .headless-plan-group-b.md
-├── .headless-plan-group-b-error.md     (if errors)
-├── .headless-log-group-a.log
-├── .headless-log-group-b.log
+├── .headless-orchestration.md              # the plan (written by planning agent)
+├── .headless-orchestration-error.md        # planning error (if planning failed)
+├── .headless-worker-prompt-group-a.md      # worker A's complete prompt
+├── .headless-worker-prompt-group-b.md      # worker B's complete prompt
+├── .headless-worker-prompt-group-c.md      # worker C's complete prompt
+├── .headless-verification-prompt.md        # verification agent's prompt
+├── .headless-plan-group-a.md               # worker A's execution plan (written by worker A)
+├── .headless-plan-group-b.md               # worker B's execution plan (written by worker B)
+├── .headless-log-group-a.log               # worker A's log (written by external orchestrator)
+├── .headless-log-group-b.log               # worker B's log (written by external orchestrator)
 └── ... (project files)
 ```
 
@@ -288,13 +377,19 @@ All `.headless-*` files should be in `.gitignore`.
 
 ## Rules (non-negotiable)
 
-1. **Orchestrate, don't implement.** Zero application code.
+1. **Plan and partition only.** Never execute application code, never spawn
+   processes.
 2. **File ownership is sacred.** No file in two groups. Violations = FAILED.
-3. **Workers are black boxes.** Don't interfere mid-flight.
-4. **Waves are sequential, groups within a wave are parallel.**
-5. **Pass the worker skill inline.** Workers get SKILL.md in their prompt.
-6. **Verify after merge.** Full suite after all workers finish.
-7. **No silent failures.** Every failure has an error file.
-8. **Timeouts are enforced.** Stuck workers get killed.
-9. **5 workers max per wave.**
-10. **Idempotent on resume.** DONE verified, not re-run.
+3. **Write complete worker prompts.** Each prompt file is fully self-contained.
+   The external orchestrator just passes it to `claude -p`.
+4. **Include the headless-planner SKILL.md in every worker prompt.** Workers
+   have no filesystem access to skill files.
+5. **Write the verification prompt.** Don't assume the external orchestrator
+   knows what to verify.
+6. **No interactive tools.** Never call AskUserQuestion or EnterPlanMode.
+   Decide and document.
+7. **Status ends at PLANNED.** The planning agent's job is done when prompt
+   files are written.
+8. **Keep plan files out of version control.** Ensure `.headless-*` is in
+   `.gitignore`. Plan files, prompt files, error files, and logs are
+   operational artifacts, not source code.
