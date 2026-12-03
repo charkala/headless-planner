@@ -132,6 +132,9 @@ Add an `## Agent Groups` section:
 4. **2-5 parallel groups is the sweet spot.** More than 6 — consolidate.
 5. **Inter-group dependencies create waves.** Wave 1 = independent groups.
    Wave 2 = groups depending on Wave 1. And so on.
+6. **Group ids are one word.** Use letters, digits, and hyphens only (`A`,
+   `B`, `auth-api`). The lowercased id names the group's files, so group `A`
+   uses `.headless-worker-prompt-group-a.md` and `.headless-plan-group-a.md`.
 
 Add a wave plan:
 
@@ -145,6 +148,12 @@ Add a wave plan:
 ### Wave 2 (after Wave 1 completes)
 - Group C (depends on A, B)
 ```
+
+Scripts parse this section, so keep the format exact. Each wave heading is
+`### Wave <n>`. Each group line is `- Group <id>`, followed by
+`(depends on <id>, <id>)` when the group has dependencies. List every group
+it depends on, not just the ones in the previous wave. The script uses that
+list to skip groups whose dependencies failed.
 
 Add a verification checklist:
 
@@ -208,7 +217,10 @@ you using the headless-planner workflow below.
 ```
 
 **Critical**: Include the complete headless-planner SKILL.md content inline.
-Workers don't have filesystem access to skill files.
+A worker started with plain `claude -p` may not have the plugin installed,
+and inlining works on any runner. If the task prompt says every worker runner
+has the headless-toolkit plugin, you may replace the inlined text with the
+line `Follow the /headless-toolkit:headless-planner skill.`
 
 ### 3. Verification prompt: `.headless-verification-prompt.md`
 
@@ -250,56 +262,37 @@ agent's job is done.
 The expected workflow from the external orchestrator's perspective:
 
 ```
-1. Spawn CC with orchestrator skill → writes plan + prompt files, then exits
-2. Read .headless-orchestration.md, parse the Waves section
+1. Run the planning agent with this skill. It writes the plan and prompt files,
+   then exits. Continue only if the plan's Status is PLANNED.
+2. Parse the Waves section of .headless-orchestration.md.
 3. For each wave in order:
-   a. Spawn worker CC agents in parallel: claude -p "$(cat .headless-worker-prompt-group-X.md)"
-   b. Wait for all workers in the wave to exit
-   c. Check exit codes and read worker plan files
-   d. If any worker FAILED, skip downstream groups that depend on it
-4. After all waves: spawn verification agent: claude -p "$(cat .headless-verification-prompt.md)"
-5. Read final results from worker plan files and verification output
+   a. Skip any group whose "depends on" list names a failed or skipped group.
+   b. Start the rest in parallel:
+      claude -p "$(cat .headless-worker-prompt-group-X.md)" --output-format json
+   c. Wait for all of them to exit.
+   d. A worker succeeded only if it exited 0, its JSON result has
+      "subtype": "success", and its worker plan file has Status COMPLETED.
+      Anything else counts as failed.
+4. After all waves, run the verification agent with
+   .headless-verification-prompt.md. It passes only if its result contains
+   HEADLESS ORCHESTRATION VERIFIED.
 ```
 
-### Example: minimal orchestrator script
+Set hard limits on every agent, e.g. `--max-budget-usd`, `--max-turns`, and
+`--permission-prompts none`. The 2-attempt retry rule in headless-planner is
+only an instruction. A cap actually stops a runaway worker.
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
+**Reference implementation**: `scripts/headless-orchestrate.sh` in the
+headless-toolkit repo does all of the above. It runs on the bash 3.2 that
+ships with macOS and doesn't need jq. `scripts/test-headless-orchestrate.sh`
+tests it against a fake `claude`.
 
-# Phase 1: Plan
-claude -p "$TASK_PROMPT" --allowedTools "Read,Write,Glob,Grep,Bash,Edit" \
-  2>&1 | tee .headless-log-planning.log
-grep -q "PLANNED" .headless-orchestration.md || { echo "Planning failed"; exit 1; }
+### Not running from a script?
 
-# Phase 2: Execute waves
-max_wave=$(grep -oP 'Wave \K[0-9]+' .headless-orchestration.md | sort -n | tail -1)
-overall_exit=0
-
-for wave in $(seq 1 "$max_wave"); do
-  pids=()
-  groups=$(sed -n "/^### Wave $wave/,/^### Wave/p" .headless-orchestration.md \
-    | grep -oP 'Group \K[A-Z]' || true)
-
-  for group in $groups; do
-    name=$(echo "$group" | tr '[:upper:]' '[:lower:]')
-    prompt_file=".headless-worker-prompt-group-${name}.md"
-    [ -f "$prompt_file" ] || continue
-    claude -p "$(cat "$prompt_file")" 2>&1 | tee ".headless-log-group-${name}.log" &
-    pids+=($!)
-  done
-
-  for pid in "${pids[@]}"; do
-    wait "$pid" || overall_exit=1
-  done
-done
-
-# Phase 3: Verify
-claude -p "$(cat .headless-verification-prompt.md)" 2>&1 | tee .headless-log-verification.log
-grep -q "VERIFIED" .headless-log-verification.log || overall_exit=1
-
-exit $overall_exit
-```
+Inside a single interactive or SDK session, Claude Code's own subagents (with
+`isolation: worktree`) and Workflows can run parallel workers without any
+external process manager. This skill targets CI and cron, where a plain script
+owns the processes and the files on disk are the contract between steps.
 
 ## Resumption
 
@@ -350,7 +343,8 @@ to stdout.
 
 ## What the orchestrator must NOT do
 
-1. Never write application code — zero source file modifications.
+1. Never write application code. The one project file you may change is
+   `.gitignore`, to add `.headless-*`.
 2. Never spawn or manage processes — the external orchestrator does this.
 3. Never execute worker steps — not even "just one quick fix."
 4. Never monitor or wait for workers — write the plan and exit.
@@ -368,8 +362,10 @@ project-root/
 ├── .headless-verification-prompt.md        # verification agent's prompt
 ├── .headless-plan-group-a.md               # worker A's execution plan (written by worker A)
 ├── .headless-plan-group-b.md               # worker B's execution plan (written by worker B)
-├── .headless-log-group-a.log               # worker A's log (written by external orchestrator)
-├── .headless-log-group-b.log               # worker B's log (written by external orchestrator)
+├── .headless-result-group-a.json           # worker A's JSON result (written by external orchestrator)
+├── .headless-log-group-a.log               # worker A's stderr (written by external orchestrator)
+├── .headless-result-verification.json      # verification agent's JSON result
+├── .headless-verification-error.md         # verification failures (if any)
 └── ... (project files)
 ```
 
@@ -382,8 +378,8 @@ All `.headless-*` files should be in `.gitignore`.
 2. **File ownership is sacred.** No file in two groups. Violations = FAILED.
 3. **Write complete worker prompts.** Each prompt file is fully self-contained.
    The external orchestrator just passes it to `claude -p`.
-4. **Include the headless-planner SKILL.md in every worker prompt.** Workers
-   have no filesystem access to skill files.
+4. **Include the headless-planner SKILL.md in every worker prompt.** Inline
+   it unless the task prompt says every worker runner has the plugin.
 5. **Write the verification prompt.** Don't assume the external orchestrator
    knows what to verify.
 6. **No interactive tools.** Never call AskUserQuestion or EnterPlanMode.
@@ -391,5 +387,5 @@ All `.headless-*` files should be in `.gitignore`.
 7. **Status ends at PLANNED.** The planning agent's job is done when prompt
    files are written.
 8. **Keep plan files out of version control.** Ensure `.headless-*` is in
-   `.gitignore`. Plan files, prompt files, error files, and logs are
+   `.gitignore` before writing the plan. Workers are told not to touch it. Plan files, prompt files, error files, and logs are
    operational artifacts, not source code.

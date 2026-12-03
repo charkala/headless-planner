@@ -1,0 +1,17 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "headless-toolkit",
+  "description": "Skills for running Claude Code headless: plan to disk, fail loudly, split work across parallel workers.",
+  "owner": {
+    "name": "charkala",
+    "url": "https://github.com/charkala"
+  },
+  "plugins": [
+    {
+      "name": "headless-toolkit",
+      "description": "headless-planner (worker workflow) and headless-orchestrator (plan and partition for parallel workers).",
+      "source": "./",
+      "category": "productivity"
+    }
+  ]
+}

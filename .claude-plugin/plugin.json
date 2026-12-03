@@ -1,0 +1,9 @@
+{
+  "name": "headless-toolkit",
+  "version": "2.0.0",
+  "description": "Plan-to-disk workflow for headless Claude Code runs, plus a planner that splits big jobs across parallel workers.",
+  "author": {
+    "name": "charkala",
+    "url": "https://github.com/charkala"
+  }
+}

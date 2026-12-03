@@ -38,6 +38,14 @@ When headless: **never call AskUserQuestion, never use EnterPlanMode, never
 prompt for confirmation.** You have no audience. Act, record, and move on — or
 fail loudly.
 
+Two things can end your work without warning:
+- **Denied tool calls.** Headless runs usually set `--permission-prompts none`,
+  so any call that would need approval is denied. A denial is a step failure.
+  Record which tool was denied, and don't retry the same call.
+- **Run caps.** The invoker may set `--max-turns` or `--max-budget-usd`, and the
+  run stops when either is reached. Update the plan file after every step so the
+  next run can resume from it.
+
 ---
 
 ## Small tasks: the lightweight path
@@ -71,7 +79,7 @@ Before anything else, verify the basics:
 
 1. **Write access.** Confirm you can write to the working directory.
 2. **Available tools.** Check what's available — task tools, test runners, linters, build systems. Record what you find; Phase 1 will use it.
-3. **Prior run detection.** Check for an existing `.headless-plan.md`. If found with status EXECUTING, you are resuming — see Resumption Protocol.
+3. **Prior run detection.** Look for an existing plan file. Under an orchestrator, check only your pre-assigned name. Otherwise check `.headless-plan.md`. If the file has status EXECUTING and its **Goal** matches your task, you are resuming. See the Resumption Protocol. In any other case, leave the file alone and pick a new name in Phase 2.
 4. **Environment snapshot.** Log: OS, shell, available runtimes, working directory, timestamp. Write this to the plan file header in Phase 2.
 
 This takes seconds and prevents discovering 6 steps in that you can't write files or have no test runner.
@@ -96,10 +104,12 @@ Before planning, understand the environment you are working in.
 
 Before creating or modifying any source file, write a plan file.
 
-**Location**: `.headless-plan.md` in the working directory root. If this file
-already exists (from a prior run or a concurrent agent), append a short suffix
-derived from the task — e.g., `.headless-plan-migrate-auth.md`. This prevents
-collisions when multiple headless agents operate in the same directory.
+**Location**: `.headless-plan.md` in the working directory root. If you are
+resuming (Phase 0), keep using that file. If a plan file exists that you are
+not resuming (a finished run, a different goal, or a concurrent agent), never
+overwrite it. Use a short suffix derived from the task instead, e.g.
+`.headless-plan-migrate-auth.md`. Under an orchestrator, always use the
+pre-assigned name.
 
 **Format**:
 
@@ -142,9 +152,10 @@ collisions when multiple headless agents operate in the same directory.
 - Include a verification step at the end (run tests, type-check, lint — whatever
   the project uses, as discovered in Phase 1).
 
-**Task tracking (optional but recommended):** If TaskCreate and TaskUpdate are
-available, register every step as a task and wire up dependencies with
-`addBlockedBy`. This gives you resumable state — if the process is interrupted
+**Task tracking (optional but recommended):** If task tools (e.g. TaskCreate
+and TaskUpdate) are available, register every step as a task and record its
+dependencies if the tool supports them. Not every model has these tools. This
+gives you resumable state — if the process is interrupted
 and restarted, the task list shows exactly where you left off. If these tools
 are not available, the plan file alone is sufficient. Do not fail or complain
 about missing task tools — just use the plan file.
@@ -188,9 +199,9 @@ When any step fails (after one retry):
 
 1. **Mark the step FAILED** in the plan file and task.
 2. **Mark dependent steps SKIPPED.**
-3. **Write an error file.** Use the same base name as the plan file but with
-   `-error` suffix (e.g., `.headless-error.md` or
-   `.headless-plan-migrate-auth-error.md`):
+3. **Write an error file.** The default plan `.headless-plan.md` uses
+   `.headless-error.md`. Any other plan file swaps `.md` for `-error.md`, so
+   `.headless-plan-migrate-auth.md` gets `.headless-plan-migrate-auth-error.md`:
 
 ```markdown
 # Headless Execution Error
@@ -326,7 +337,7 @@ If all are false, proceed with the retry. Record which items you checked.
 7. **Maximize useful output.** A partial result with clear records of what
    failed is better than no result at all. Execute every independent step you
    can.
-8. **Keep plan files out of version control.** If the project has a `.gitignore`, ensure `.headless-*` is listed. If no `.gitignore` exists, create one containing `.headless-*`. Plan files, error files, and logs are operational artifacts, not source code.
+8. **Keep plan files out of version control.** In standalone mode, make sure `.gitignore` lists `.headless-*`, and create the file if it doesn't exist. Under an orchestrator, leave `.gitignore` alone because the orchestrator already handled it. Plan files, error files, and logs are operational artifacts, not source code.
 
 ---
 
@@ -335,7 +346,7 @@ If all are false, proceed with the retry. Record which items you checked.
 When this skill is invoked with a scoped assignment from an orchestrator (you will see "Files you own" and "Files you may read but NOT modify" in your prompt), additional rules apply:
 
 1. **Respect file ownership.** Only create or modify files listed in your owned-files list. If a step requires modifying a file outside your ownership, mark the step FAILED with reason "file outside ownership scope" and continue.
-2. **Read-only files are read-only.** You may read shared files for context but never write to them.
+2. **Read-only files are read-only.** You may read shared files for context but never write to them. This includes `.gitignore` unless you own it.
 3. **Ignore steps outside your assignment.** Even if you can see the full plan for context, only execute steps explicitly assigned to you.
 4. **Your plan file name is pre-assigned.** Use the worker plan file name given in your prompt (e.g., `.headless-plan-group-a.md`), not the default `.headless-plan.md`.
 5. **Exit cleanly.** When your assigned steps are all DONE, FAILED, or SKIPPED, write your summary and exit. Do not attempt other groups' work.
